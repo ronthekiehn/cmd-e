@@ -1,3 +1,5 @@
+const GEMINI_MODEL = "gemini-3.1-flash-lite";
+
 export default {
   async fetch(request, env) {
     // Handle CORS preflight requests
@@ -85,47 +87,10 @@ async function handleEventRequest(request, env) {
   
 	const prompt = `Reference timestamp: ${timestamp}\n\nUser input: ${input}`;
   
-  const apiKey = env.API_KEY;
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=${apiKey}`;
-  
-  const requestBody = {
-    contents: [
-      {
-        parts: [{ text: prompt }],
-      },
-    ],systemInstruction: {
-      "role": "user",
-      "parts": [{
-          text: eventInstructions
-      }
-      ]
-    }
-  };
-
-  const response = await fetch(url, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify(requestBody),
-  });
-
-  if (!response.ok) {
-    throw new Error(`API Error: ${response.status} - ${response.statusText}`);
-  }
-
-  const data = await response.json();
-  const generatedText = data?.candidates?.[0]?.content?.parts?.[0]?.text || "";
-  
-  return new Response(generatedText, {
-    headers: {
-      "Content-Type": "application/json",
-      "Access-Control-Allow-Origin": "*",
-    },
-  });
+  return generateJson(env, prompt, eventInstructions);
 }
 
-async function handleRecurrenceRequest(request) {
+async function handleRecurrenceRequest(request, env) {
   const { input, timestamp } = await request.json();
   
   const recurrenceInstructions = 
@@ -141,38 +106,40 @@ async function handleRecurrenceRequest(request) {
 
   const prompt = `Reference timestamp: ${timestamp}\n\nUser input: ${input}`;
   
-  const apiKey = env.API_KEY;
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=${apiKey}`;
-  
-  const requestBody = {
-    contents: [
-      {
-        parts: [{ text: prompt }],
-      },
-    ],systemInstruction: {
-      "role": "user",
-      "parts": [{
-          text: recurrenceInstructions
-      }
-      ]
-    }
-  };
+  return generateJson(env, prompt, recurrenceInstructions);
+}
 
-  const response = await fetch(url, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
+async function generateJson(env, prompt, systemInstruction) {
+  const response = await fetch(
+    `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-goog-api-key": env.API_KEY,
+      },
+      body: JSON.stringify({
+        contents: [{ parts: [{ text: prompt }] }],
+        systemInstruction: { parts: [{ text: systemInstruction }] },
+        generationConfig: { responseMimeType: "application/json" },
+      }),
     },
-    body: JSON.stringify(requestBody),
-  });
+  );
 
   if (!response.ok) {
     throw new Error(`API Error: ${response.status} - ${response.statusText}`);
   }
 
   const data = await response.json();
-  const generatedText = data?.candidates?.[0]?.content?.parts?.[0]?.text || "";
-  
+  const generatedText = data?.candidates?.[0]?.content?.parts
+    ?.filter((part) => !part.thought)
+    .map((part) => part.text ?? "")
+    .join("") ?? "";
+  const generated = JSON.parse(generatedText);
+  if (!generated || typeof generated !== "object" || Array.isArray(generated)) {
+    throw new Error("Gemini did not return a JSON object");
+  }
+
   return new Response(generatedText, {
     headers: {
       "Content-Type": "application/json",
