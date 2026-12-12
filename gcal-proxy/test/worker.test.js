@@ -17,11 +17,12 @@ for (const [path, input, output] of [
 ]) {
   test(`${path} sends the configured Gemini model and returns the extension's JSON shape`, async (t) => {
     const mock = t.mock.method(globalThis, "fetch", async (url, options) => {
-      assert.equal(url, "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent");
+      assert.equal(url, "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent");
       assert.equal(options.method, "POST");
       assert.equal(options.headers["x-goog-api-key"], env.API_KEY);
       const payload = JSON.parse(options.body);
       assert.equal(payload.generationConfig.responseMimeType, "application/json");
+    assert.deepEqual(payload.generationConfig.responseJsonSchema.required, path === "/event" ? ["Type", "Title", "Start", "End", "Other"] : ["freq", "interval"]);
       assert.ok(payload.contents[0].parts[0].text.includes(input));
       assert.ok(payload.contents[0].parts[0].text.includes(timestamp));
       assert.match(payload.systemInstruction.parts[0].text, path === "/event" ? /Title/ : /freq/);
@@ -53,4 +54,40 @@ test("CORS preflight works without calling Gemini", async (t) => {
   assert.ok(response.ok);
   assert.equal(response.headers.get("Access-Control-Allow-Methods"), "POST, OPTIONS");
   assert.equal(mock.mock.callCount(), 0);
+});
+
+test("429 exposes only sanitized quota and retry information", async (t) => {
+  t.mock.method(globalThis, "fetch", async () => Response.json({ error: {
+    status: "RESOURCE_EXHAUSTED",
+    message: "private project=1234, credential=secret",
+    details: [
+      { "@type": "type.googleapis.com/google.rpc.QuotaFailure", violations: [
+        { quotaMetric: "generativelanguage.googleapis.com/generate_content_free_tier_requests",
+          quotaId: "GenerateRequestsPerDayPerProjectPerModel-FreeTier",
+          quotaValue: "0", quotaDimensions: { project: "private-project" } },
+        { quotaMetric: "do-not-echo-this", quotaValue: "1234" },
+      ] },
+      { "@type": "type.googleapis.com/google.rpc.RetryInfo", retryDelay: "2.25s" },
+      { "@type": "type.googleapis.com/google.rpc.ErrorInfo", metadata: { consumer: "projects/1234" } },
+    ],
+  } }, { status: 429, headers: { "X-Private": "secret" } }));
+  const result = await worker.fetch(request("/recurrence", "synthetic"), env);
+  assert.equal(result.status, 429);
+  assert.equal(result.headers.get("x-private"), null);
+  assert.equal(result.headers.get("Access-Control-Allow-Origin"), "*");
+  assert.deepEqual(await result.json(), {
+    error: "Gemini rate limited this request",
+    upstream: { httpStatus: 429, model: "gemini-4-hydrogen", status: "RESOURCE_EXHAUSTED",
+      quotas: [{ kind: "requests_per_day", limit: 0 }], retryAfterSeconds: 3 },
+  });
+});
+
+test("bare non-JSON 429 stays actionable without exposing the body", async (t) => {
+  t.mock.method(globalThis, "fetch", async () => new Response("private upstream payload", { status: 429 }));
+  const result = await worker.fetch(request("/event", "synthetic"), env);
+  assert.equal(result.status, 429);
+  assert.deepEqual(await result.json(), {
+    error: "Gemini rate limited this request",
+    upstream: { httpStatus: 429, model: "gemini-4-hydrogen" },
+  });
 });
