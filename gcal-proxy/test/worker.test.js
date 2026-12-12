@@ -17,7 +17,7 @@ for (const [path, input, output] of [
 ]) {
   test(`${path} sends the configured Gemini model and returns the extension's JSON shape`, async (t) => {
     const mock = t.mock.method(globalThis, "fetch", async (url, options) => {
-      assert.equal(url, "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent");
+      assert.equal(url, "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent");
       assert.equal(options.method, "POST");
       assert.equal(options.headers["x-goog-api-key"], env.API_KEY);
       const payload = JSON.parse(options.body);
@@ -77,7 +77,7 @@ test("429 exposes only sanitized quota and retry information", async (t) => {
   assert.equal(result.headers.get("Access-Control-Allow-Origin"), "*");
   assert.deepEqual(await result.json(), {
     error: "Gemini rate limited this request",
-    upstream: { httpStatus: 429, model: "gemini-4-hydrogen", status: "RESOURCE_EXHAUSTED",
+    upstream: { httpStatus: 429, model: "gemini-3.5-flash-lite", status: "RESOURCE_EXHAUSTED",
       quotas: [{ kind: "requests_per_day", limit: 0 }], retryAfterSeconds: 3 },
   });
 });
@@ -88,6 +88,26 @@ test("bare non-JSON 429 stays actionable without exposing the body", async (t) =
   assert.equal(result.status, 429);
   assert.deepEqual(await result.json(), {
     error: "Gemini rate limited this request",
-    upstream: { httpStatus: 429, model: "gemini-4-hydrogen" },
+    upstream: { httpStatus: 429, model: "gemini-3.5-flash-lite" },
   });
+});
+
+test("explicit next weekdays use the supplied local date, not the server date", async (t) => {
+  for (const [timestamp, input, expected] of [
+    ["12/10/2026, 10:00:00 AM", "Coffee next Saturday", "Coffee 2026-12-12"],
+    ["2026-12-31T23:30:00-08:00", "Review next Thursday", "Review 2027-01-07"],
+    ["invalid reference", "Coffee next Saturday", "Coffee next Saturday"],
+    ["2026-02-31T10:00:00Z", "Coffee next Saturday", "Coffee next Saturday"],
+  ]) {
+    const mock = t.mock.method(globalThis, "fetch", async (_url, options) => {
+      assert.equal(JSON.parse(options.body).contents[0].parts[0].text, "Reference timestamp: " + timestamp + "\n\nUser input: " + expected);
+      return Response.json({ candidates: [{ content: { parts: [{ text: "{}" }] } }] });
+    });
+    const response = await worker.fetch(new Request("https://worker.example/event", {
+      method: "POST", body: JSON.stringify({ input, timestamp }),
+    }), env);
+    assert.equal(response.status, 200);
+    assert.equal(mock.mock.callCount(), 1);
+    mock.mock.restore();
+  }
 });
