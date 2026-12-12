@@ -1,4 +1,4 @@
-const GEMINI_MODEL = "gemini-4-hydrogen";
+const GEMINI_MODEL = "gemini-3.5-flash-lite";
 
 const string = { type: "string" };
 const EVENT_SCHEMA = {
@@ -57,6 +57,25 @@ export default {
   }
 };
 
+const WEEKDAYS = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
+
+function resolveNextWeekdays(input, timestamp) {
+  if (typeof input !== "string" || typeof timestamp !== "string") return input;
+  const iso = timestamp.match(/^(\d{4})-(\d{2})-(\d{2})(?:T|\s|$)/);
+  const us = timestamp.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4}),?\s+\d{1,2}:\d{2}/);
+  if (!iso && !us) return input;
+  const [year, month, day] = (iso ? iso.slice(1) : [us[3], us[1], us[2]]).map(Number);
+  // Use the supplied wall date, independent of the Worker's timezone.
+  const base = new Date(Date.UTC(year, month - 1, day));
+  if (base.getUTCFullYear() !== year || base.getUTCMonth() !== month - 1 || base.getUTCDate() !== day) return input;
+  return input.replace(/\bnext\s+(sunday|monday|tuesday|wednesday|thursday|friday|saturday)\b/gi, (_phrase, weekday) => {
+    const delta = (WEEKDAYS.indexOf(weekday.toLowerCase()) - base.getUTCDay() + 7) % 7 || 7;
+    const date = new Date(base);
+    date.setUTCDate(base.getUTCDate() + delta);
+    return date.toISOString().slice(0, 10);
+  });
+}
+
 async function handleEventRequest(request, env) {
   const { input, timestamp } = await request.json();
   
@@ -92,7 +111,7 @@ async function handleEventRequest(request, env) {
 		  
 		  'Remember, no markdown, and no code blocks, only JSON';
   
-	const prompt = `Reference timestamp: ${timestamp}\n\nUser input: ${input}`;
+	const prompt = `Reference timestamp: ${timestamp}\n\nUser input: ${resolveNextWeekdays(input, timestamp)}`;
   
   return generateJson(env, prompt, eventInstructions, EVENT_SCHEMA);
 }
