@@ -1,3 +1,22 @@
+const GEMINI_MODEL = "gemini-4-hydrogen";
+
+const string = { type: "string" };
+const EVENT_SCHEMA = {
+  type: "object",
+  properties: { Type: { type: "string", enum: ["Event", "Task"] }, Title: string, Start: string, End: string, Other: string },
+  required: ["Type", "Title", "Start", "End", "Other"],
+};
+const RECURRENCE_SCHEMA = {
+  type: "object",
+  properties: {
+    freq: { type: "string", enum: ["DAILY", "WEEKLY", "MONTHLY", "YEARLY"] },
+    interval: { type: "integer", minimum: 1 },
+    count: { type: "integer", minimum: 1 },
+    until: string,
+  },
+  required: ["freq", "interval"],
+};
+
 export default {
   async fetch(request, env) {
     // Handle CORS preflight requests
@@ -32,18 +51,8 @@ export default {
       
       return new Response('Not Found', { status: 404 });
       
-    } catch (error) {
-      console.error("Error generating content:", error);
-      return new Response(
-        JSON.stringify({ error: error.message || "Failed to generate content" }),
-        {
-          status: 500,
-          headers: {
-            "Content-Type": "application/json",
-            "Access-Control-Allow-Origin": "*",
-          },
-        }
-      );
+    } catch {
+      return errorResponse(500, { error: "Failed to generate content" });
     }
   }
 };
@@ -85,47 +94,10 @@ async function handleEventRequest(request, env) {
   
 	const prompt = `Reference timestamp: ${timestamp}\n\nUser input: ${input}`;
   
-  const apiKey = env.API_KEY;
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=${apiKey}`;
-  
-  const requestBody = {
-    contents: [
-      {
-        parts: [{ text: prompt }],
-      },
-    ],systemInstruction: {
-      "role": "user",
-      "parts": [{
-          text: eventInstructions
-      }
-      ]
-    }
-  };
-
-  const response = await fetch(url, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify(requestBody),
-  });
-
-  if (!response.ok) {
-    throw new Error(`API Error: ${response.status} - ${response.statusText}`);
-  }
-
-  const data = await response.json();
-  const generatedText = data?.candidates?.[0]?.content?.parts?.[0]?.text || "";
-  
-  return new Response(generatedText, {
-    headers: {
-      "Content-Type": "application/json",
-      "Access-Control-Allow-Origin": "*",
-    },
-  });
+  return generateJson(env, prompt, eventInstructions, EVENT_SCHEMA);
 }
 
-async function handleRecurrenceRequest(request) {
+async function handleRecurrenceRequest(request, env) {
   const { input, timestamp } = await request.json();
   
   const recurrenceInstructions = 
@@ -141,42 +113,99 @@ async function handleRecurrenceRequest(request) {
 
   const prompt = `Reference timestamp: ${timestamp}\n\nUser input: ${input}`;
   
-  const apiKey = env.API_KEY;
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=${apiKey}`;
-  
-  const requestBody = {
-    contents: [
-      {
-        parts: [{ text: prompt }],
-      },
-    ],systemInstruction: {
-      "role": "user",
-      "parts": [{
-          text: recurrenceInstructions
-      }
-      ]
-    }
-  };
+  return generateJson(env, prompt, recurrenceInstructions, RECURRENCE_SCHEMA);
+}
 
-  const response = await fetch(url, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
+async function generateJson(env, prompt, systemInstruction, responseJsonSchema) {
+  const response = await fetch(
+    `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-goog-api-key": env.API_KEY,
+      },
+      body: JSON.stringify({
+        contents: [{ parts: [{ text: prompt }] }],
+        systemInstruction: { parts: [{ text: systemInstruction }] },
+        generationConfig: { responseMimeType: "application/json", responseJsonSchema, thinkingConfig: { thinkingLevel: "low" } },
+      }),
     },
-    body: JSON.stringify(requestBody),
-  });
+  );
 
   if (!response.ok) {
-    throw new Error(`API Error: ${response.status} - ${response.statusText}`);
+    return upstreamError(response);
   }
 
   const data = await response.json();
-  const generatedText = data?.candidates?.[0]?.content?.parts?.[0]?.text || "";
-  
+  const generatedText = data?.candidates?.[0]?.content?.parts
+    ?.filter((part) => !part.thought)
+    .map((part) => part.text ?? "")
+    .join("") ?? "";
+  const generated = JSON.parse(generatedText);
+  if (!generated || typeof generated !== "object" || Array.isArray(generated)) {
+    throw new Error("Gemini did not return a JSON object");
+  }
+
   return new Response(generatedText, {
     headers: {
       "Content-Type": "application/json",
       "Access-Control-Allow-Origin": "*",
     },
+  });
+}
+
+function errorResponse(status, payload) {
+  return Response.json(payload, {
+    status,
+    headers: { "Access-Control-Allow-Origin": "*" },
+  });
+}
+
+const RPC_STATUSES = new Set([
+  "RESOURCE_EXHAUSTED", "INVALID_ARGUMENT", "PERMISSION_DENIED",
+  "UNAUTHENTICATED", "NOT_FOUND", "FAILED_PRECONDITION", "UNAVAILABLE",
+  "DEADLINE_EXCEEDED", "INTERNAL",
+]);
+
+function quotaKind(metric, id) {
+  const match = typeof metric === "string" && metric.match(
+    /^generativelanguage\.googleapis\.com\/generate_content_(?:(?:free_tier|paid_tier)_)?(requests|input_token_count|output_token_count)$/,
+  );
+  if (!match) return undefined;
+  const window = typeof id === "string" &&
+    id.match(/^(?:GenerateRequests|GenerateContentInputTokens|GenerateContentOutputTokens)Per(Day|Minute)PerProjectPerModel(?:-FreeTier|-PaidTier)?$/);
+  return window ? `${match[1]}_per_${window[1].toLowerCase()}` : match[1];
+}
+
+async function upstreamError(response) {
+  const body = await response.json().catch(() => null);
+  const source = body?.error;
+  const status = response.status;
+  const upstream = { httpStatus: status, model: GEMINI_MODEL };
+  if (RPC_STATUSES.has(source?.status)) upstream.status = source.status;
+  const quotas = [];
+  for (const detail of Array.isArray(source?.details) ? source.details : []) {
+    if (detail?.["@type"] === "type.googleapis.com/google.rpc.QuotaFailure") {
+      const violations = Array.isArray(detail.violations) ? detail.violations : [];
+      for (const violation of violations.slice(0, 5 - quotas.length)) {
+        const kind = quotaKind(violation?.quotaMetric, violation?.quotaId);
+        if (!kind) continue;
+        const raw = violation.quotaValue;
+        const quota = { kind };
+        if ((typeof raw === "number" || (typeof raw === "string" && /^\d{1,16}$/.test(raw))) &&
+            Number.isSafeInteger(Number(raw)) && Number(raw) >= 0) quota.limit = Number(raw);
+        quotas.push(quota);
+      }
+    }
+    if (detail?.["@type"] === "type.googleapis.com/google.rpc.RetryInfo" &&
+        typeof detail.retryDelay === "string" && /^\d{1,9}(?:\.\d{1,9})?s$/.test(detail.retryDelay)) {
+      upstream.retryAfterSeconds = Math.ceil(Number(detail.retryDelay.slice(0, -1)));
+    }
+  }
+  if (quotas.length) upstream.quotas = quotas;
+  return errorResponse(status === 429 ? 429 : 502, {
+    error: status === 429 ? "Gemini rate limited this request" : "Gemini request failed",
+    upstream,
   });
 }

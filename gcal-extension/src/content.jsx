@@ -176,6 +176,10 @@ const QuickAddEvent = () => {
   }, [isDragging]);
 
   const parseJsonResponse = async (response) => {
+    if (response.status === 429) {
+      throw new Error("Gemini is rate limited. Try again later.");
+    }
+    if (!response.ok) throw new Error("Event creation failed");
     try {
       return await response.clone().json();
     } catch (error) {
@@ -302,8 +306,8 @@ const QuickAddEvent = () => {
       setIsOpen(false);
       chrome.storage.sync.set({ quickAddPosition: position });
     } catch (error) {
-      console.error('Failed to create event:', error);
-      setError('Event creation failed');
+      setError(error.message === 'Gemini is rate limited. Try again later.'
+        ? error.message : 'Event creation failed');
       setMessages([]);
     } finally {
       setLoading(false);
